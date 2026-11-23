@@ -260,6 +260,72 @@ export function cliPrinterPreset(printer: ProfileJson): ProfileJson {
 // system name. A list that names the user's printer itself -- one the user
 // pointed at it in the GUI -- would fail once keepSystemParent has made the
 // parent that system name, so the parent is added alongside (bambuddy#3250).
+// Filament settings that hold one value per extruder variant of the printer
+// ("Direct Drive Standard", "Direct Drive High Flow", ...). Any one of them
+// tells how many variants a filament profile carries values for.
+const FILAMENT_VARIANT_KEYS = [
+  "filament_max_volumetric_speed",
+  "nozzle_temperature",
+  "nozzle_temperature_initial_layer",
+];
+
+/**
+ * Name the extruder variants a flattened filament profile carries values for
+ * (bambuddy#3136).
+ *
+ * A Bambu filament profile such as "Bambu PLA Basic @BBL P2S 0.8 nozzle" holds
+ * one value per variant of its printer -- filament_max_volumetric_speed
+ * ["21", "40"] for Standard and High Flow -- but none of its parents names the
+ * variants: the list comes from fdm_filament_common, ["Direct Drive
+ * Standard"]. The CLI looks a value up by variant name, so a High Flow slice
+ * fell back to the Standard value (21 instead of 40 mm3/s). Bambu Studio's GUI
+ * names the variants from the printer when it loads the profile, which is
+ * what this does: measured on 02.09.01.70, a P2S 0.8 High Flow export carries
+ * filament_extruder_variant ["Direct Drive Standard", "Direct Drive High
+ * Flow"] and filament_self_index ["1", "1"], and slices at 40.
+ *
+ * The names are the printer's variants over all its extruders, each once, in
+ * order: an H2D 0.8 export (both extruders Standard and High Flow) names the
+ * filament ["Direct Drive Standard", "Direct Drive High Flow"], not one entry
+ * per extruder, and slices High Flow at 40 where Standard is 30. Applied only
+ * when that list has exactly as many entries as the filament has values and
+ * starts with the variants the filament already names. An H2D 0.4, whose
+ * right extruder adds TPU High Flow, gives four names for three values; how
+ * the GUI lays that out is not measured, so it is left alone, as is anything
+ * else that does not line up.
+ */
+export function nameFilamentVariants(
+  filament: ProfileJson,
+  printer: ProfileJson | null | undefined,
+): ProfileJson {
+  const lists = printer?.extruder_variant_list;
+  if (!Array.isArray(lists) || lists.length === 0 || !lists.every((l) => typeof l === "string")) {
+    return filament;
+  }
+  const variants: string[] = [];
+  for (const list of lists as string[]) {
+    for (const variant of list.split(",").map((v) => v.trim())) {
+      if (variant.length > 0 && !variants.includes(variant)) variants.push(variant);
+    }
+  }
+
+  const named = Array.isArray(filament.filament_extruder_variant)
+    ? (filament.filament_extruder_variant as unknown[])
+    : ["Direct Drive Standard"];
+  if (variants.length <= named.length) return filament;
+  if (!named.every((v, i) => v === variants[i])) return filament;
+
+  const carriesAll = FILAMENT_VARIANT_KEYS.some((key) => {
+    const value = filament[key];
+    return Array.isArray(value) && value.length === variants.length;
+  });
+  if (!carriesAll) return filament;
+
+  filament.filament_extruder_variant = variants;
+  filament.filament_self_index = variants.map(() => "1");
+  return filament;
+}
+
 export function acceptPrinterParent(
   profile: ProfileJson,
   printer: PrinterIdentity | null,

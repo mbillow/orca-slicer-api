@@ -15,6 +15,7 @@ import {
   getDefaultBundledProfilesPath,
   acceptPrinterParent,
   cliPrinterPreset,
+  nameFilamentVariants,
   normalizeFromField,
   printerIdentity,
   resolveProfile,
@@ -193,6 +194,7 @@ export async function sliceModel(
         diskCategoryDir: "filaments",
         bundledProfilesPath,
         printer: printerId,
+        printerProfile: printer?.profile,
       });
       if (p) filamentPaths.push(p.path);
     }
@@ -749,6 +751,8 @@ interface MaterializeProfileArgs {
   // The printer preset already materialised for this slice, for the
   // process and filament ones (see acceptPrinterParent).
   printer?: PrinterIdentity | null;
+  // Its resolved profile, for the filament ones (see nameFilamentVariants).
+  printerProfile?: ProfileJson;
 }
 
 async function materializeProfile(
@@ -823,6 +827,9 @@ async function materializeProfile(
   normalizeFromField(profile);
   if (args.category !== "machine") {
     acceptPrinterParent(profile, args.printer ?? null);
+  }
+  if (args.category === "filament") {
+    nameFilamentVariants(profile, args.printerProfile);
   }
 
   const outPath = path.join(args.inputDir, args.filename);
