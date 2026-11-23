@@ -80,6 +80,7 @@ export async function sliceModel(
   // Also checked before the workdir exists, so a malformed map is a plain
   // 400 rather than a half-prepared slice to clean up.
   const filamentMap = parseFilamentMap(settings);
+  const nozzleVolumeType = parseNozzleVolumeType(settings);
 
   let workdir: string;
   let inPath: string;
@@ -203,6 +204,7 @@ export async function sliceModel(
   const args = buildSliceArgs({
     settings,
     filamentMap,
+    nozzleVolumeType,
     printerPath,
     presetPath,
     filamentPaths,
@@ -473,6 +475,7 @@ function truncate(s: string, max: number): string {
 export function buildSliceArgs(opts: {
   settings: SlicingSettings;
   filamentMap?: string[];
+  nozzleVolumeType?: string[];
   printerPath?: string;
   presetPath?: string;
   filamentPaths: string[];
@@ -482,6 +485,7 @@ export function buildSliceArgs(opts: {
   const {
     settings,
     filamentMap,
+    nozzleVolumeType,
     printerPath,
     presetPath,
     filamentPaths,
@@ -521,6 +525,12 @@ export function buildSliceArgs(opts: {
     // Manual mode -- the auto modes regroup the filaments themselves.
     args.push("--filament-map", filamentMap.join(","));
     args.push("--filament-map-mode", "Manual");
+  }
+
+  if (nozzleVolumeType && nozzleVolumeType.length > 0) {
+    // Without it the CLI slices every extruder as Standard, whatever nozzle
+    // the printer has fitted (bambuddy#3136).
+    args.push("--nozzle-volume-type", nozzleVolumeType.join(","));
   }
 
   if (settings.bedType) {
@@ -567,6 +577,42 @@ export function parseFilamentMap(
     }
   }
   return entries;
+}
+
+// The flows the CLI's `nozzle_volume_type` takes in both BambuStudio and
+// OrcaSlicer, spelt as the enum names it parses.
+const NOZZLE_VOLUME_TYPES = new Map(
+  ["Standard", "High Flow"].map((name) => [name.toLowerCase(), name]),
+);
+
+/**
+ * Parse `settings.nozzleVolumeType` into one flow per extruder.
+ *
+ * Returns undefined when none was given, which leaves the CLI arguments
+ * untouched. An unknown flow is answered with a 400 rather than dropped: the
+ * CLI would fall back to Standard, which is the very mismatch this is for.
+ */
+export function parseNozzleVolumeType(
+  settings: SlicingSettings,
+): string[] | undefined {
+  const raw = settings.nozzleVolumeType;
+  if (raw === undefined || raw === null) return undefined;
+  const entries = String(raw)
+    .split(/[,;]/)
+    .map((e) => e.trim())
+    .filter((e) => e.length > 0);
+  if (entries.length === 0) return undefined;
+  return entries.map((e) => {
+    const name = NOZZLE_VOLUME_TYPES.get(e.toLowerCase());
+    if (!name) {
+      throw new AppError(
+        400,
+        `Invalid nozzleVolumeType "${String(raw)}"`,
+        'nozzleVolumeType must list "Standard" or "High Flow" per extruder, e.g. "High Flow,Standard"',
+      );
+    }
+    return name;
+  });
 }
 
 export function parseDiskFilamentNames(settings: SlicingSettings): string[] {

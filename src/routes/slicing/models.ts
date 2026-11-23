@@ -40,6 +40,15 @@ export interface SlicingSettings {
   // config or the 3MF is echoed into the output and ignored. When this is
   // absent the CLI arguments are exactly what they were without it.
   filamentMap?: string;
+  // Printers sold with Standard and High Flow nozzles (everything from P1P up;
+  // not the A-series): the flow of the fitted nozzle, one per extruder in
+  // extruder order, comma- or semicolon-separated, e.g. "High Flow" or
+  // "High Flow,Standard". Sliced with --load-settings, the CLI sets every
+  // extruder to Standard unless `--nozzle-volume-type` says otherwise, so a
+  // High Flow printer warned "nozzle setting does not match the slicing
+  // file" (bambuddy#3136). When this is absent the CLI arguments are exactly
+  // what they were without it.
+  nozzleVolumeType?: string;
 }
 
 export interface SliceResult {
