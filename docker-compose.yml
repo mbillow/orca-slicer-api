@@ -72,8 +72,8 @@ services:
       context: .
       dockerfile: Dockerfile.bambu-studio
       args:
-        BAMBU_VERSION: "${BAMBU_VERSION:-02.09.01.70}"
-    image: bambu-studio-api:bambu${BAMBU_VERSION:-02.09.01.70}
+        BAMBU_VERSION: "${BAMBU_VERSION:-02.09.02.62}"
+    image: bambu-studio-api:bambu${BAMBU_VERSION:-02.09.02.62}
     container_name: bambu-studio-api
     restart: unless-stopped
     ports:
