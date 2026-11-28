@@ -690,20 +690,31 @@ const PRINT_TIME_PATTERNS = [
   /; estimated printing time \(normal mode\) =\s*((?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?)/i,
 ];
 
+// A print with several filaments gets one value per filament on the same
+// line: "; total filament weight [g] : 18.40,18.33" (BambuStudio) or
+// "; filament used [g] = 18.40, 18.33" (OrcaSlicer). The print's total is
+// their sum (bambuddy#3764).
+const NUMBER_LIST = String.raw`(\d+(?:\.\d+)?(?:[ \t]*,[ \t]*\d+(?:\.\d+)?)*)`;
+
 const FILAMENT_MM_PATTERNS = [
-  /; filament used \[mm\] =\s*(\d+(?:\.\d+)?)/,
-  /; total filament length \[mm\]\s*:\s*(\d+(?:\.\d+)?)/,
+  new RegExp(String.raw`; filament used \[mm\] =[ \t]*` + NUMBER_LIST),
+  new RegExp(String.raw`; total filament length \[mm\][ \t]*:[ \t]*` + NUMBER_LIST),
 ];
 
 const FILAMENT_G_PATTERNS = [
-  /; filament used \[g\] =\s*(\d+(?:\.\d+)?)/,
-  /; total filament weight \[g\]\s*:\s*(\d+(?:\.\d+)?)/,
+  new RegExp(String.raw`; filament used \[g\] =[ \t]*` + NUMBER_LIST),
+  new RegExp(String.raw`; total filament weight \[g\][ \t]*:[ \t]*` + NUMBER_LIST),
 ];
 
-function firstNumber(content: string, patterns: RegExp[]): number {
+function summedNumbers(content: string, patterns: RegExp[]): number {
   for (const pattern of patterns) {
     const match = content.match(pattern);
-    if (match) return parseFloat(match[1]);
+    if (match) {
+      const total = match[1]
+        .split(",")
+        .reduce((sum, value) => sum + parseFloat(value), 0);
+      return Math.round(total * 100) / 100;
+    }
   }
   return 0;
 }
@@ -725,8 +736,8 @@ function parseMetaDataFromString(content: string): SliceMetaData {
   try {
     return {
       printTime: parseDuration(content, PRINT_TIME_PATTERNS),
-      filamentUsedG: firstNumber(content, FILAMENT_G_PATTERNS),
-      filamentUsedMm: firstNumber(content, FILAMENT_MM_PATTERNS),
+      filamentUsedG: summedNumbers(content, FILAMENT_G_PATTERNS),
+      filamentUsedMm: summedNumbers(content, FILAMENT_MM_PATTERNS),
     };
   } catch (err) {
     console.error("Failed to parse metadata from string:", err);

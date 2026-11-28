@@ -85,6 +85,43 @@ describe("G-code metadata extraction", () => {
     expect(data.printTime).toBe(16 * 60 + 33);
   });
 
+  // bambuddy#3764: a print with several filaments gets one value per
+  // filament on the same line. Reading only the first reported the first
+  // filament's grams as the whole print's.
+  it("sums BambuStudio's per-filament totals", async () => {
+    const data = await getMetaDataFromFile(
+      await gcodeFile(
+        `; HEADER_BLOCK_START
+; BambuStudio 02.09.01.70
+; model printing time: 1h 2m 3s; total estimated time: 1h 10m 0s
+; total filament length [mm] : 6169.00,6147.26
+; total filament volume [cm^3] : 14839.60,14787.31
+; total filament weight [g] : 18.40,18.33
+; filament: 1,2
+; HEADER_BLOCK_END
+` + CONFIG_BLOCK_NOISE,
+      ),
+    );
+
+    expect(data.filamentUsedG).toBe(36.73);
+    expect(data.filamentUsedMm).toBe(12316.26);
+  });
+
+  it("sums OrcaSlicer's per-filament values", async () => {
+    // OrcaSlicer separates with ", " and writes 0 for an unused filament.
+    const data = await getMetaDataFromFile(
+      await gcodeFile(
+        `; filament used [mm] = 6169.00, 0, 6147.26
+; filament used [cm3] = 14.84, 0, 14.79
+; filament used [g] = 18.40, 0, 18.33
+` + CONFIG_BLOCK_NOISE,
+      ),
+    );
+
+    expect(data.filamentUsedG).toBe(36.73);
+    expect(data.filamentUsedMm).toBe(12316.26);
+  });
+
   it("is not fooled by the config block's filament_* keys", async () => {
     // A header-less file must report nothing rather than picking up a
     // retract length and calling it grams.
