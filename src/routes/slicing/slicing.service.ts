@@ -1,4 +1,4 @@
-import { promises as fs, createReadStream } from "fs";
+import { promises as fs, createReadStream, openSync, closeSync, constants as fsConstants } from "fs";
 import * as path from "path";
 import * as os from "os";
 import { spawn, execFile } from "child_process";
@@ -402,17 +402,17 @@ export async function getMetaDataFromFile(
  * would ENOENT. mkfifo runs synchronously beforehand so the read open
  * always finds the FIFO present even if the slicer is slow to attach.
  */
-function startProgressReader(
+export function startProgressReader(
   fifoPath: string,
   requestId: string,
 ): { close: () => void } {
   let buffer = "";
   let closed = false;
-  // The FIFO read end blocks until the slicer opens the write end.
-  // Node's createReadStream + flag 'r' opens with O_RDONLY which blocks;
-  // we want O_NONBLOCK so the read open returns immediately and waits
-  // for data via epoll. If the slicer dies before writing anything, the
-  // read end gets EOF cleanly instead of hanging.
+  // Opening the FIFO's read end ('r' = O_RDONLY) blocks until the slicer
+  // opens the write end, and Node runs that open() in one of libuv's four
+  // worker threads. A non-blocking open would see EOF at once, before the
+  // slicer has started, and lose all progress; so the open blocks, and
+  // close() releases it when the slicer never got that far (bambuddy#3805).
   const stream = createReadStream(fifoPath, {
     flags: "r",
     encoding: "utf-8",
@@ -445,6 +445,18 @@ function startProgressReader(
   return {
     close: () => {
       closed = true;
+      // The slicer may never have opened the write end: it exited first, or
+      // its build ignores --pipe (Bambu Studio and OrcaSlicer only write the
+      // pipe on Linux). The read open() above is then still blocked in a
+      // worker thread, and destroy() can't cancel it; four of those and every
+      // fs call in the sidecar, /health included, waits forever. Opening the
+      // write end once lets that open() return, and the reader sees EOF.
+      // ENXIO (no reader waiting) and ENOENT (FIFO gone) leave nothing to do.
+      try {
+        closeSync(openSync(fifoPath, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK));
+      } catch {
+        // nothing was waiting on the FIFO
+      }
       stream.destroy();
     },
   };
