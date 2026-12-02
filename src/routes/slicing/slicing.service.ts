@@ -24,6 +24,10 @@ import {
   type ProfileJson,
 } from "./profile-resolver";
 import { progressStore, parseProgressLine } from "./progress-store";
+import {
+  filamentColours,
+  stampLegacyBambuProject,
+} from "./cli-quirks";
 import { resolveBundlePresetPath } from "../profiles/bundle.service";
 
 /**
@@ -110,6 +114,7 @@ export async function sliceModel(
   let printerPath: string | undefined;
   let presetPath: string | undefined;
   const filamentPaths: string[] = [];
+  const filaments: Array<{ path: string; profile: ProfileJson }> = [];
 
   try {
     // Bundle selectors take precedence over the flat-disk diskName lookup
@@ -196,17 +201,54 @@ export async function sliceModel(
         printer: printerId,
         printerProfile: printer?.profile,
       });
-      if (p) filamentPaths.push(p.path);
+      if (p) {
+        filamentPaths.push(p.path);
+        filaments.push(p);
+      }
     }
   } catch (error) {
     await fs.rm(workdir, { recursive: true, force: true });
     throw error;
   }
 
+  // CLI quirks (cli-quirks.ts), in this order because they depend on each
+  // other. A pre-2.0 project sliced with a loaded process preset is stamped as
+  // 2.0.0 so the CLI's old-params conversion doesn't undo its supports. Only
+  // then are the slot colors passed, which keeps the prime tower: a tower on a
+  // project that is still pre-2.0 gets the legacy shape and can run off the
+  // bed. Both are best-effort; when either can't be done the slice runs
+  // exactly as it did before.
+  let legacyUnstamped = false;
+  if (inPath.toLowerCase().endsWith(".3mf")) {
+    try {
+      const legacy = await stampLegacyBambuProject(inPath, {
+        stamp: Boolean(printerPath && presetPath),
+      });
+      if (legacy.stamped) {
+        console.info(
+          `Project saved by ${legacy.legacyVersion}: stamped as BambuStudio-02.00.00.00 so the CLI keeps the loaded process's support settings`,
+        );
+      }
+      legacyUnstamped = legacy.legacyVersion !== null && !legacy.stamped;
+    } catch (err) {
+      legacyUnstamped = true;
+      console.warn(
+        `Could not check the project's BambuStudio version: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  // Only for 3MFs: the CLI rejects --filament-colour for other model types.
+  const colors =
+    inPath.toLowerCase().endsWith(".3mf") && !legacyUnstamped
+      ? filamentColours(filaments.map((f) => f.profile))
+      : null;
+
   const args = buildSliceArgs({
     settings,
     filamentMap,
     nozzleVolumeType,
+    filamentColours: colors ?? undefined,
     printerPath,
     presetPath,
     filamentPaths,
@@ -490,6 +532,7 @@ export function buildSliceArgs(opts: {
   settings: SlicingSettings;
   filamentMap?: string[];
   nozzleVolumeType?: string[];
+  filamentColours?: string[];
   printerPath?: string;
   presetPath?: string;
   filamentPaths: string[];
@@ -500,6 +543,7 @@ export function buildSliceArgs(opts: {
     settings,
     filamentMap,
     nozzleVolumeType,
+    filamentColours,
     printerPath,
     presetPath,
     filamentPaths,
@@ -531,6 +575,13 @@ export function buildSliceArgs(opts: {
     // OrcaSlicer / BambuStudio CLI expects ALL filament profiles in a single
     // --load-filaments arg, semicolon-separated, in plate slot order.
     args.push("--load-filaments", filamentPaths.join(";"));
+  }
+
+  if (filamentColours && filamentColours.length > 0) {
+    // The slot colors, one per loaded filament (bambuddy#3825). Without them
+    // the CLI drops the prime tower whenever every slot uses the same preset;
+    // with them it also recomputes the flush volumes, as the GUI does.
+    args.push("--filament-colour", filamentColours.join(";"));
   }
 
   if (filamentMap && filamentMap.length > 0) {
