@@ -5,7 +5,11 @@ import archiver from "archiver";
 import { Open } from "unzipper";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  applyBambuCliQuirks,
+  bambuCliQuirksApply,
   filamentColours,
+  parseBambuVersion,
+  sharePresetName,
   legacyBambuVersion,
   rewriteZipEntry,
   stampLegacyBambuProject,
@@ -80,9 +84,35 @@ describe("stampLegacyBambuVersion", () => {
   });
 
   it("leaves a project older than 1.5.9 alone (translate_old must still run)", () => {
-    expect(stampLegacyBambuVersion(model("BambuStudio-01.05.08.20"))).toBeNull();
+    // As the CLI reads it, 01.05.00.08 is 1.5.8.
+    expect(stampLegacyBambuVersion(model("BambuStudio-01.05.00.08"))).toBeNull();
     expect(stampLegacyBambuVersion(model("BambuStudio-01.04.00.00"))).toBeNull();
-    expect(legacyBambuVersion(model("BambuStudio-01.05.08.20"))).toBe("BambuStudio-01.05.08.20");
+    expect(stampLegacyBambuVersion(model("BambuStudio-1.5"))).toBeNull();
+    expect(legacyBambuVersion(model("BambuStudio-01.05.00.08"))).toBe("BambuStudio-01.05.00.08");
+  });
+
+  it("compares versions the way the CLI parses them", () => {
+    // AA.BB.CC.DD is AA.BB.(CC*100+DD): 01.05.08.20 is 1.5.820, past 1.5.9,
+    // so the CLI skips translate_old for it and the stamp is safe.
+    expect(stampLegacyBambuVersion(model("BambuStudio-01.05.08.20"))).toBe(model("BambuStudio-02.00.00.00"));
+    expect(parseBambuVersion("01.05.08.20")).toEqual([1, 5, 820]);
+    expect(parseBambuVersion("1.9")).toEqual([1, 9, 0]);
+    expect(parseBambuVersion("01.09.00.70-beta")).toEqual([1, 9, 70]);
+    expect(parseBambuVersion("1.9.0+build7")).toEqual([1, 9, 0]);
+    expect(parseBambuVersion("abc")).toBeNull();
+    expect(parseBambuVersion("1")).toBeNull();
+  });
+
+  it("treats a 2-part or suffixed old version as old", () => {
+    expect(legacyBambuVersion(model("BambuStudio-1.9"))).toBe("BambuStudio-1.9");
+    expect(stampLegacyBambuVersion(model("BambuStudio-1.9"))).toBe(model("BambuStudio-02.00.00.00"));
+    expect(legacyBambuVersion(model("BambuStudio-01.09.00.70-beta"))).toBe("BambuStudio-01.09.00.70-beta");
+    expect(legacyBambuVersion(model("BambuStudio-2.0"))).toBeNull();
+  });
+
+  it("treats a version the CLI cannot read as old, and never stamps it", () => {
+    expect(legacyBambuVersion(model("BambuStudio-dev"))).toBe("BambuStudio-dev");
+    expect(stampLegacyBambuVersion(model("BambuStudio-dev"))).toBeNull();
   });
 
   it("stamps from 1.5.9 up", () => {
@@ -230,5 +260,104 @@ describe("zip rewriting", () => {
     const file = path.join(dir, "p.3mf");
     await makeZip(file, [["a.txt", "a"]]);
     expect(await rewriteZipEntry(file, "nope", () => Buffer.from("x"))).toBe(false);
+  });
+});
+
+describe("applyBambuCliQuirks", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "cli-quirks-apply-"));
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  async function project(app: string): Promise<string> {
+    const file = path.join(dir, "p.3mf");
+    await new Promise<void>((resolve, reject) => {
+      const out = createWriteStream(file);
+      const zip = archiver("zip");
+      out.on("close", () => resolve());
+      zip.on("error", reject);
+      zip.pipe(out);
+      zip.append(`<model><metadata name="Application">${app}</metadata></model>`, {
+        name: "3D/3dmodel.model",
+      });
+      void zip.finalize();
+    });
+    return file;
+  }
+
+  async function application(file: string): Promise<string> {
+    const d = await Open.file(file);
+    const model = d.files.find((f) => f.path === "3D/3dmodel.model");
+    return (await model!.buffer()).toString();
+  }
+
+  const slots: ProfileJson[] = [
+    { name: PLA, filament_colour: ["#BB3D43"] },
+    { name: PLA, filament_colour: ["#000000"] },
+  ];
+
+  it("stamps an old project, then passes the colors", async () => {
+    const file = await project("BambuStudio-01.10.01.50");
+    const colors = await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "bambu" });
+    expect(colors).toEqual(["#BB3D43", "#000000"]);
+    expect(await application(file)).toContain("BambuStudio-02.00.00.00");
+  });
+
+  it("passes no colors to an old project it may not stamp", async () => {
+    // Slice as designed loads no process: the stamp is skipped, so the tower
+    // would come back in its legacy shape.
+    const file = await project("BambuStudio-01.10.01.50");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: false, flavor: "bambu" })).toBeNull();
+    expect(await application(file)).toContain("BambuStudio-01.10.01.50");
+  });
+
+  it("passes the colors for a 2.0+ project without touching it", async () => {
+    const file = await project("BambuStudio-02.09.02.62");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "bambu" })).toEqual([
+      "#BB3D43",
+      "#000000",
+    ]);
+    expect(await application(file)).toContain("BambuStudio-02.09.02.62");
+  });
+
+  it("leaves the OrcaSlicer image exactly as before", async () => {
+    const file = await project("BambuStudio-01.10.01.50");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "orca" })).toBeNull();
+    expect(await application(file)).toContain("BambuStudio-01.10.01.50");
+  });
+
+  it("never passes colors with a model that is not a 3MF", async () => {
+    const file = path.join(dir, "cube.stl");
+    await fs.writeFile(file, "solid cube\nendsolid cube\n");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "bambu" })).toBeNull();
+  });
+
+  it("slices as before when the 3MF cannot be read", async () => {
+    const file = path.join(dir, "broken.3mf");
+    await fs.writeFile(file, "not a zip");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "bambu" })).toBeNull();
+  });
+
+  it("passes no colors when the presets differ: the CLI keeps the tower and the project's flush volumes", async () => {
+    const file = await project("BambuStudio-02.09.02.62");
+    const mixed: ProfileJson[] = [slots[0], { name: "Bambu PETG HF @BBL P3C", filament_colour: ["#000000"] }];
+    expect(await applyBambuCliQuirks(file, mixed, { processLoaded: true, flavor: "bambu" })).toBeNull();
+    expect(sharePresetName(slots)).toBe(true);
+    expect(sharePresetName(mixed)).toBe(false);
+    expect(sharePresetName([slots[0]])).toBe(false);
+  });
+
+  it("passes no colors to a project whose version the CLI cannot read", async () => {
+    const file = await project("BambuStudio-dev");
+    expect(await applyBambuCliQuirks(file, slots, { processLoaded: true, flavor: "bambu" })).toBeNull();
+  });
+
+  it("reads the flavor the images set", () => {
+    expect(bambuCliQuirksApply("bambu")).toBe(true);
+    expect(bambuCliQuirksApply(undefined)).toBe(true);
+    expect(bambuCliQuirksApply("orca")).toBe(false);
   });
 });

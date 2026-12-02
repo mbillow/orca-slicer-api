@@ -32,9 +32,28 @@ import type { ProfileJson } from "./profile-resolver";
 
 const MODEL_ENTRY = "3D/3dmodel.model";
 const LEGACY_STAMP = "02.00.00.00";
-// open tag, "BambuStudio-", major, the rest of the version, close tag
+// open tag, "BambuStudio-", the version as written, close tag
 const APPLICATION_RE =
-  /(<metadata\s+name=["']Application["']\s*>\s*)(BambuStudio-)(\d+)\.(\d+\.\d+(?:\.\d+)?)(\s*<\/metadata>)/;
+  /(<metadata\s+name=["']Application["']\s*>\s*)(BambuStudio-)([^<]*?)(\s*<\/metadata>)/;
+
+/**
+ * A BambuStudio version the way the CLI reads it (src/semver/semver.c): a
+ * `+metadata` and `-prerelease` suffix are dropped, then two to four numeric
+ * parts, and a fourth part folds into the patch (`AA.BB.CC.DD` is
+ * AA.BB.(CC*100+DD), so 01.05.08.50 is 1.5.850). Null when the CLI could not
+ * parse it either.
+ */
+export function parseBambuVersion(raw: string): [number, number, number] | null {
+  const core = raw.trim().split("+")[0].split("-")[0];
+  const parts = core.split(".");
+  if (parts.length < 2 || parts.length > 4 || !parts.every((p) => /^\d+$/.test(p))) return null;
+  const [major, minor, third = 0, fourth] = parts.map(Number);
+  return [major, minor, fourth === undefined ? third : third * 100 + fourth];
+}
+
+function below(v: [number, number, number], [maj, min, pat]: [number, number, number]): boolean {
+  return v[0] !== maj ? v[0] < maj : v[1] !== min ? v[1] < min : v[2] < pat;
+}
 
 /**
  * The per-slot colors to pass as `--filament-colour`, read from each loaded
@@ -59,17 +78,21 @@ export function filamentColours(profiles: ProfileJson[]): string[] | null {
 /**
  * The `Application` stamp of a pre-2.0 BambuStudio project, e.g.
  * "BambuStudio-01.10.01.50", or null for 2.0+ and other slicers' projects.
+ * A BambuStudio stamp the CLI cannot parse counts as old too: the CLI then
+ * has no version to clear its old-project gates with.
  */
 export function legacyBambuVersion(modelXml: string): string | null {
   const m = APPLICATION_RE.exec(modelXml);
-  if (!m || Number(m[3]) >= 2) return null;
-  return `${m[2]}${m[3]}.${m[4]}`;
+  if (!m) return null;
+  const version = parseBambuVersion(m[3]);
+  if (version !== null && !below(version, [2, 0, 0])) return null;
+  return `${m[2]}${m[3]}`;
 }
 
 /**
  * The model XML with a pre-2.0 BambuStudio `Application` stamp raised to
  * 2.0.0, or null when it must stay as it is: not a BambuStudio project,
- * already 2.0+, or older than 1.5.9.
+ * already 2.0+, older than 1.5.9, or a version the CLI cannot read.
  *
  * The CLI gates its old-project conversions on the file version
  * (BambuStudio.cpp, `Semver old_version...`):
@@ -81,22 +104,29 @@ export function legacyBambuVersion(modelXml: string): string | null {
  * 2.0.0 is the lowest version past the keep_old_params gate, so it skips that
  * conversion alone and the 2.2 / 2.7 ones still run. A project older than
  * 1.5.9 isn't stamped at all: raising it would also skip translate_old and
- * misplace its objects.
+ * misplace its objects. Versions compare as the CLI parses them
+ * (parseBambuVersion).
  */
 export function stampLegacyBambuVersion(modelXml: string): string | null {
   if (legacyBambuVersion(modelXml) === null) return null;
   const m = APPLICATION_RE.exec(modelXml);
-  if (!m) return null;
-  const [minor, patch] = m[4].split(".").map(Number);
-  const major = Number(m[3]);
-  const atLeast159 =
-    major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 9)));
-  if (!atLeast159) return null;
+  const version = m ? parseBambuVersion(m[3]) : null;
+  if (version === null || below(version, [1, 5, 9])) return null;
   return modelXml.replace(
     APPLICATION_RE,
-    (_all, open: string, app: string, _major, _rest, close: string) =>
-      `${open}${app}${LEGACY_STAMP}${close}`,
+    (_all, open: string, app: string, _version, close: string) => `${open}${app}${LEGACY_STAMP}${close}`,
   );
+}
+
+/**
+ * Whether every loaded filament preset has the same name: the one case the
+ * CLI turns the prime tower off for ("map all the filaments to the same one",
+ * keyed on each loaded preset's name). Only then are the colors passed. They
+ * also make the CLI recompute the project's flush volumes, which every other
+ * slice keeps as the project stores them.
+ */
+export function sharePresetName(profiles: ProfileJson[]): boolean {
+  return profiles.length > 1 && new Set(profiles.map((p) => p.name)).size === 1;
 }
 
 export interface LegacyProjectResult {
@@ -125,6 +155,55 @@ export async function stampLegacyBambuProject(
     return out === null ? null : Buffer.from(out, "utf-8");
   });
   return { legacyVersion, stamped };
+}
+
+/**
+ * Whether the workarounds here apply: only to the BambuStudio CLI. Both
+ * sidecar images set SLICER_FLAVOR; unset counts as BambuStudio, as in the
+ * e2e tests. The stamp is tuned to BambuStudio's own version thresholds, and
+ * OrcaSlicer was never checked against either quirk, so its image slices
+ * exactly as before.
+ */
+export function bambuCliQuirksApply(flavor: string | undefined): boolean {
+  return (flavor ?? "bambu").trim().toLowerCase() === "bambu";
+}
+
+/**
+ * Both workarounds, in the order they depend on each other, for one slice.
+ * Returns the colors to pass as `--filament-colour`, or null to pass none.
+ * `flavor` defaults to SLICER_FLAVOR.
+ *
+ * A pre-2.0 project sliced with a loaded process preset is stamped as 2.0.0
+ * first, so the CLI's old-params conversion doesn't undo its supports. Only
+ * then are the slot colors passed, which keeps the prime tower: a tower on a
+ * project that is still pre-2.0 gets the legacy shape and can run off the
+ * bed. Both are best-effort: when either can't be done, or the slicer is not
+ * BambuStudio, the slice runs exactly as it did before. Colors only ever go
+ * with a 3MF; the CLI rejects the flag for other model types.
+ */
+export async function applyBambuCliQuirks(
+  inPath: string,
+  filamentProfiles: ProfileJson[],
+  { processLoaded, flavor }: { processLoaded: boolean; flavor?: string },
+): Promise<string[] | null> {
+  if (!bambuCliQuirksApply(flavor ?? process.env.SLICER_FLAVOR) || !inPath.toLowerCase().endsWith(".3mf")) {
+    return null;
+  }
+  let legacyUnstamped = false;
+  try {
+    const legacy = await stampLegacyBambuProject(inPath, { stamp: processLoaded });
+    if (legacy.stamped) {
+      console.info(
+        `Project saved by ${legacy.legacyVersion}: stamped as BambuStudio-02.00.00.00 so the CLI keeps the loaded process's support settings`,
+      );
+    }
+    legacyUnstamped = legacy.legacyVersion !== null && !legacy.stamped;
+  } catch (err) {
+    legacyUnstamped = true;
+    console.warn(`Could not check the project's BambuStudio version: ${(err as Error).message}`);
+  }
+  if (legacyUnstamped || !sharePresetName(filamentProfiles)) return null;
+  return filamentColours(filamentProfiles);
 }
 
 const ZIP32_LIMIT = 0xfffffffe;
