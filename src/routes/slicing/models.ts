@@ -49,6 +49,15 @@ export interface SlicingSettings {
   // file" (bambuddy#3136). When this is absent the CLI arguments are exactly
   // what they were without it.
   nozzleVolumeType?: string;
+  // Bambu Studio color mixing (bambuddy#3919): renumber the project's filament
+  // slots with the CLI's own remap (`--old-to-new-filament-map`), e.g. to add a
+  // physical filament before the mixed ones, which Studio keeps after every
+  // physical slot. JSON of `FilamentRemap` (slicing.service.ts). The uploaded
+  // filament profiles are the new physical slots; the mixes get none.
+  filamentRemap?: string;
+  // Export the 3MF without slicing it (only with exportType "3mf"): the
+  // project as the CLI loaded it, e.g. after a filament remap.
+  noSlice?: boolean | string;
 }
 
 export interface SliceResult {

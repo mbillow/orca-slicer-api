@@ -82,6 +82,11 @@ export async function sliceModel(
   // Also checked before the workdir exists, so a malformed map is a plain
   // 400 rather than a half-prepared slice to clean up.
   const filamentMap = parseFilamentMap(settings);
+  const noSlice = parseNoSlice(settings);
+  const remap = parseFilamentRemap(
+    settings,
+    tempProfiles?.filaments?.length ?? 0,
+  );
   const nozzleVolumeType = parseNozzleVolumeType(settings);
 
   let workdir: string;
@@ -219,6 +224,8 @@ export async function sliceModel(
     filamentMap,
     nozzleVolumeType,
     filamentColours: colors ?? undefined,
+    remap,
+    noSlice,
     printerPath,
     presetPath,
     filamentPaths,
@@ -503,6 +510,8 @@ export function buildSliceArgs(opts: {
   filamentMap?: string[];
   nozzleVolumeType?: string[];
   filamentColours?: string[];
+  remap?: FilamentRemap;
+  noSlice?: boolean;
   printerPath?: string;
   presetPath?: string;
   filamentPaths: string[];
@@ -513,7 +522,8 @@ export function buildSliceArgs(opts: {
     settings,
     filamentMap,
     nozzleVolumeType,
-    filamentColours,
+    remap,
+    noSlice,
     printerPath,
     presetPath,
     filamentPaths,
@@ -526,8 +536,13 @@ export function buildSliceArgs(opts: {
     args.push("--export-3mf", "result.3mf");
   }
 
-  const sliceArg = settings.plate === undefined ? "1" : settings.plate;
-  args.push("--slice", sliceArg);
+  // A remap needs one colour per new slot; it replaces the quirk's colours.
+  const filamentColours = remap ? remap.colours : opts.filamentColours;
+
+  if (!noSlice) {
+    const sliceArg = settings.plate === undefined ? "1" : settings.plate;
+    args.push("--slice", sliceArg);
+  }
 
   if (settings.arrange !== undefined) {
     args.push("--arrange", settings.arrange ? "1" : "0");
@@ -544,7 +559,18 @@ export function buildSliceArgs(opts: {
   if (filamentPaths.length > 0) {
     // OrcaSlicer / BambuStudio CLI expects ALL filament profiles in a single
     // --load-filaments arg, semicolon-separated, in plate slot order.
-    args.push("--load-filaments", filamentPaths.join(";"));
+    // With a remap, the uploaded profiles are the new physical slots and
+    // every mixed slot after them gets an empty entry, which
+    // --load-defaultfila fills (the remap then copies each mix's preset
+    // from its first component).
+    const padding = remap
+      ? Array(Math.max(0, remap.colours.length - filamentPaths.length)).fill("")
+      : [];
+    args.push("--load-filaments", [...filamentPaths, ...padding].join(";"));
+  }
+
+  if (remap) {
+    args.push("--load-defaultfila");
   }
 
   if (filamentColours && filamentColours.length > 0) {
@@ -552,6 +578,26 @@ export function buildSliceArgs(opts: {
     // the CLI drops the prime tower whenever every slot uses the same preset;
     // with them it also recomputes the flush volumes, as the GUI does.
     args.push("--filament-colour", filamentColours.join(";"));
+  }
+
+  if (remap) {
+    // Spellings checked against the 02.09.02.62 CLI: dashes (underscores are
+    // "Invalid option"), string lists joined by ";", and bool lists only as
+    // one "--flag=0,1" argument (a separate value is read as the input file).
+    const bools = (values: boolean[]) =>
+      values.map((v) => (v ? "1" : "0")).join(",");
+    args.push("--filament-mixed-components", remap.components.join(";"));
+    args.push("--filament-mixed-sublayer-ratios", remap.ratios.join(";"));
+    args.push("--filament-mixed-gradient-range", remap.gradientRange.join(";"));
+    if (remap.gradientCurve.some((c) => c !== "")) {
+      args.push(
+        "--filament-mixed-gradient-curve",
+        remap.gradientCurve.join(";"),
+      );
+    }
+    args.push(`--filament-is-mixed=${bools(remap.isMixed)}`);
+    args.push(`--filament-mixed-gradient=${bools(remap.gradient)}`);
+    args.push("--old-to-new-filament-map", remap.oldToNew.join(","));
   }
 
   if (filamentMap && filamentMap.length > 0) {
@@ -582,6 +628,98 @@ export function buildSliceArgs(opts: {
   args.push(inPath);
 
   return args;
+}
+
+/**
+ * A renumbering of the project's filament slots for the CLI's remap mode
+ * (bambuddy#3919). `oldToNew` has one 1-based new slot per old slot; every
+ * other list has one entry per new slot.
+ */
+export interface FilamentRemap {
+  oldToNew: number[];
+  colours: string[];
+  isMixed: boolean[];
+  components: string[];
+  ratios: string[];
+  gradient: boolean[];
+  gradientRange: string[];
+  gradientCurve: string[];
+}
+
+const HEX_COLOUR = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+
+const isStrings = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+const isBools = (v: unknown): v is boolean[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "boolean");
+
+/**
+ * Parse `settings.filamentRemap`, or undefined when it is absent. `uploaded`
+ * is the number of filament profiles sent: the new physical slots, which can
+ * never be more than the new slots.
+ */
+export function parseFilamentRemap(
+  settings: SlicingSettings,
+  uploaded: number,
+): FilamentRemap | undefined {
+  const raw = settings.filamentRemap;
+  if (raw === undefined || raw === "") return undefined;
+  const invalid = (why: string) =>
+    new AppError(400, "Invalid filamentRemap", why);
+
+  let parsed: Partial<FilamentRemap>;
+  try {
+    parsed = JSON.parse(String(raw));
+  } catch {
+    throw invalid("filamentRemap must be JSON");
+  }
+  const { oldToNew, colours, isMixed, components, ratios } = parsed;
+  const { gradient, gradientRange, gradientCurve } = parsed;
+  if (
+    !Array.isArray(oldToNew) ||
+    !oldToNew.every((x) => Number.isInteger(x)) ||
+    !isStrings(colours) ||
+    !isBools(isMixed) ||
+    !isStrings(components) ||
+    !isStrings(ratios) ||
+    !isBools(gradient) ||
+    !isStrings(gradientRange) ||
+    !isStrings(gradientCurve)
+  ) {
+    throw invalid(
+      "filamentRemap needs oldToNew, colours, isMixed, components, ratios, " +
+        "gradient, gradientRange and gradientCurve",
+    );
+  }
+  const slots = colours.length;
+  const lists = [isMixed, components, ratios, gradient, gradientRange];
+  if ([...lists, gradientCurve].some((list) => list.length !== slots)) {
+    throw invalid(`every per-slot list must have ${slots} entries`);
+  }
+  if (!colours.every((c) => HEX_COLOUR.test(c))) {
+    throw invalid("colours must be #RRGGBB or #RRGGBBAA");
+  }
+  if (!oldToNew.every((n) => n >= 1 && n <= slots)) {
+    throw invalid(`oldToNew must map every old slot to 1..${slots}`);
+  }
+  if (uploaded > slots) {
+    throw invalid(`${uploaded} filament profiles for ${slots} slots`);
+  }
+  return parsed as FilamentRemap;
+}
+
+/** Whether to export without slicing; only with exportType "3mf". */
+export function parseNoSlice(settings: SlicingSettings): boolean {
+  const raw = settings.noSlice;
+  const on = raw === true || raw === "true" || raw === "1";
+  if (on && settings.exportType !== "3mf") {
+    throw new AppError(
+      400,
+      "noSlice needs exportType 3mf",
+      "Without slicing, only the 3MF project can be exported",
+    );
+  }
+  return on;
 }
 
 /**
